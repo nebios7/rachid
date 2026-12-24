@@ -1,0 +1,423 @@
+#!/bin/bash
+#
+# Rechid - Qwen4-35B-A3B for macOS (Apple Silicon / Metal)
+#
+# Usage:
+#   ./rechid start            start the local server (or restart if needed)
+#   ./rechid stop             stop the server
+#   ./rechid status           show server/model status
+#   ./rechid chat             start if needed and open the chat UI
+#   ./rechid setup <agent>    configure an agent (pi, omp, claude-code, codex, opencode)
+#   ./rechid bench            quick speed/quality smoke test
+#   ./rechid doctor           check the machine, model and server
+#   ./rechid download         download the model with the Hugging Face CLI
+#   ./rechid update           check for a newer llama-server / model (manual)
+#
+# Environment overrides:
+#   RECHID_PORT=8087          HTTP port
+#   RECHID_CTX=16384          context size in tokens
+#   RECHID_MODEL=...          path to the first GGUF shard
+#   RECHID_LLAMA_SERVER=...   path to llama-server
+#   RECHID_API_KEY=...        key advertised to agents (server does not require it)
+#
+
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SERVER_DIR="$ROOT/server"
+PID_FILE="$SERVER_DIR/rechid.pid"
+LOG_FILE="$SERVER_DIR/rechid.log"
+MODEL_DIR="${RECHID_MODEL_DIR:-$HOME/models/qwen4-35b-a3b-q4km}"
+PORT="${RECHID_PORT:-8087}"
+CTX="${RECHID_CTX:-16384}"
+API_KEY="${RECHID_API_KEY:-local-rechid}"
+MODEL_ID="${RECHID_MODEL_ID:-qwen4-35b-a3b}"
+LLAMA_SERVER="${RECHID_LLAMA_SERVER:-}"
+
+mkdir -p "$SERVER_DIR"
+
+info()  { printf '%s\n' "$*"; }
+warn()  { printf 'warning: %s\n' "$*" >&2; }
+error() { printf 'error: %s\n' "$*" >&2; }
+
+die() { error "$*"; exit 1; }
+
+find_llama_server() {
+  if [ -n "$LLAMA_SERVER" ]; then
+    [ -x "$LLAMA_SERVER" ] || die "llama-server not found or not executable: $LLAMA_SERVER"
+    printf '%s' "$LLAMA_SERVER"
+    return
+  fi
+  for candidate in \
+    "/opt/homebrew/bin/llama-server" \
+    "/usr/local/bin/llama-server" \
+    "$(command -v llama-server 2>/dev/null || true)"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      printf '%s' "$candidate"
+      return
+    fi
+  done
+  die "llama-server introuvable. Installez le backend llama.cpp avec: brew install llama.cpp"
+}
+
+find_model() {
+  if [ -n "${RECHID_MODEL:-}" ]; then
+    [ -f "$RECHID_MODEL" ] || die "model not found: $RECHID_MODEL"
+    printf '%s' "$RECHID_MODEL"
+    return
+  fi
+  # Prefer the Q4_K_M shards shipped with this setup, then any Qwen4 GGUF.
+  for pattern in \
+    "$MODEL_DIR"/UD-Q4_K_M/*-00001-of-00002.gguf \
+    "$MODEL_DIR"/*-00001-of-00002.gguf \
+    "$MODEL_DIR"/*.gguf; do
+    for file in $pattern; do
+      if [ -s "$file" ]; then
+        printf '%s' "$file"
+        return
+      fi
+    done
+  done
+  die "model introuvable dans $MODEL_DIR. Lancez: $0 download"
+}
+
+model_shards() {
+  local first="$1" dir base prefix idx total i num candidate
+  dir="$(dirname "$first")"
+  base="$(basename "$first")"
+  if [[ "$base" =~ ^(.+-)([0-9]{5})-of-([0-9]{5})\.gguf$ ]]; then
+    prefix="${BASH_REMATCH[1]}"
+    idx="${BASH_REMATCH[2]}"
+    total="${BASH_REMATCH[3]}"
+    for ((i = 1; i <= total; i++)); do
+      printf -v num '%05d' "$i"
+      candidate="$dir/${prefix}${num}-of-${total}.gguf"
+      [ -f "$candidate" ] && printf '%s\n' "$candidate"
+    done
+  else
+    printf '%s\n' "$first"
+  fi
+}
+
+server_pid() {
+  [ -f "$PID_FILE" ] || return 1
+  local pid
+  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  printf '%s' "$pid"
+}
+
+server_ready() {
+  curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1
+}
+
+wait_ready() {
+  local deadline=$((SECONDS + ${RECHID_START_TIMEOUT:-120}))
+  local pid
+  pid="$(server_pid 2>/dev/null || true)"
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if server_ready; then
+      return 0
+    fi
+    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+      return 1
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+start_server() {
+  local binary model pid
+  local -a shards=()
+  local -a model_args=()
+  binary="$(find_llama_server)"
+  model="$(find_model)"
+  while IFS= read -r shard; do
+    shards+=("$shard")
+  done < <(model_shards "$model")
+  if [ "${#shards[@]}" -eq 0 ]; then
+    die "no model shards found"
+  fi
+  model_args=(--model "${shards[0]}")
+  if [ "${#shards[@]}" -gt 1 ]; then
+    for ((i = 1; i < ${#shards[@]}; i++)); do
+      model_args+=(--shard "${shards[i]}")
+    done
+  fi
+
+  if pid="$(server_pid)" && server_ready; then
+    info "Rechid is already running on http://127.0.0.1:${PORT} (pid ${pid})"
+    return 0
+  fi
+
+  # Clean up a stale pid file or a dead process still holding the port.
+  if [ -f "$PID_FILE" ]; then
+    old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+      info "Stopping stale Rechid process ${old_pid}..."
+      kill "$old_pid" 2>/dev/null || true
+      sleep 2
+      kill -9 "$old_pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+  fi
+
+  info "Starting Rechid (Qwen4-35B-A3B, Metal) on http://127.0.0.1:${PORT}"
+  info "Model: ${shards[0]}"
+  if [ "${#shards[@]}" -gt 1 ]; then
+    info "Shards: ${#shards[@]}"
+  fi
+  info "Log:   $LOG_FILE"
+
+  # shellcheck disable=SC2086
+  nohup "$binary" \
+    "${model_args[@]}" \
+    --host 127.0.0.1 \
+    --port "$PORT" \
+    --ctx-size "$CTX" \
+    --parallel 1 \
+    --n-gpu-layers 99 \
+    --flash-attn on \
+    --cache-type-k q8_0 \
+    --cache-type-v q8_0 \
+    --alias "$MODEL_ID" \
+    >"$LOG_FILE" 2>&1 &
+  pid=$!
+  printf '%s\n' "$pid" >"$PID_FILE"
+
+  if wait_ready; then
+    info "Rechid is ready: http://127.0.0.1:${PORT}"
+    info "Model ID: ${MODEL_ID}"
+    info "Chat UI:  http://127.0.0.1:${PORT}/"
+    return 0
+  fi
+
+  error "Rechid did not become ready in time. Last log lines:"
+  tail -n 40 "$LOG_FILE" >&2 || true
+  return 1
+}
+
+stop_server() {
+  local pid
+  if pid="$(server_pid)"; then
+    info "Stopping Rechid (pid ${pid})..."
+    kill "$pid" 2>/dev/null || true
+    local i
+    for i in $(seq 1 50); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    info "Stopped."
+  else
+    info "Rechid is not running."
+  fi
+  rm -f "$PID_FILE"
+}
+
+status_server() {
+  local pid
+  if pid="$(server_pid)" && server_ready; then
+    info "Rechid: running on http://127.0.0.1:${PORT} (pid ${pid})"
+    if command -v jq >/dev/null 2>&1; then
+      curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/v1/models" | jq -r '.data[]? | "Model: \(.id)  context: \(.max_context_tokens // "?")"' || true
+    else
+      curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/v1/models" | head -c 2000 || true
+    fi
+    return 0
+  fi
+  if [ -f "$PID_FILE" ]; then
+    warn "Rechid has a pid file but is not responding. Run: $0 stop"
+  fi
+  info "Rechid: stopped"
+  return 1
+}
+
+download_model() {
+  command -v hf >/dev/null 2>&1 || die "hf CLI introuvable. Installez-le avec: brew install python && pip install -U huggingface_hub"
+  mkdir -p "$MODEL_DIR"
+  info "Downloading unsloth/Qwen4-35B-A3B-GGUF (UD-Q4_K_M) to $MODEL_DIR"
+  info "This is roughly 35 GB; it may take a while. The download can be resumed."
+  hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_M/*" --local-dir "$MODEL_DIR"
+  info "Done."
+}
+
+do_bench() {
+  local binary
+  binary="$(find_llama_server)"
+  server_pid >/dev/null 2>&1 || start_server >/dev/null || die "server is not ready"
+
+  command -v python3 >/dev/null 2>&1 || die "python3 introuvable"
+  python3 - "$PORT" "$API_KEY" "$MODEL_ID" <<'PY'
+import json
+import sys
+import time
+import urllib.request
+
+port, api_key, model_id = sys.argv[1], sys.argv[2], sys.argv[3]
+url = f"http://127.0.0.1:{port}/v1/chat/completions"
+payload = {
+    "model": model_id,
+    "messages": [{"role": "user", "content": "Réponds en une phrase. Décris le rôle d'un modèle local."}],
+    "max_tokens": 256,
+    "temperature": 0.0,
+    "stream": False,
+}
+data = json.dumps(payload).encode("utf-8")
+req = urllib.request.Request(
+    url,
+    data=data,
+    headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+    method="POST",
+)
+start = time.perf_counter()
+with urllib.request.urlopen(req, timeout=600) as response:
+    result = json.loads(response.read().decode("utf-8"))
+elapsed = time.perf_counter() - start
+text = result["choices"][0]["message"]["content"]
+usage = result.get("usage") or {}
+completion = int(usage.get("completion_tokens") or 0)
+print(f"Reply ({len(text)} chars):")
+print(text.strip())
+print()
+if completion:
+    print(f"Generated {completion} tokens in {elapsed:.2f}s -> {completion/elapsed:.1f} tok/s")
+else:
+    print(f"Elapsed {elapsed:.2f}s (usage metadata not returned)")
+PY
+}
+
+do_doctor() {
+  local ok=0
+  info "Rechid doctor"
+  info "------------"
+  printf 'Platform:      %s\n' "$(uname -srm)"
+  printf 'Chip:          %s\n' "$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
+  printf 'Memory:        %s GB\n' "$(( $(sysctl -n hw.memsize) / 1073741824 ))"
+  printf 'Disk free:     %s GB\n' "$(( $(df -Pk "$HOME" | awk 'NR==2 {print $4}') / 1048576 ))"
+  printf 'macOS:         %s\n' "$(sw_vers -productVersion 2>/dev/null || echo unknown)"
+
+  if command -v llama-server >/dev/null 2>&1 || [ -x "/opt/homebrew/bin/llama-server" ]; then
+    printf 'llama-server:  %s\n' "$(find_llama_server)"
+  else
+    printf 'llama-server:  MISSING (brew install llama.cpp)\n'
+    ok=1
+  fi
+
+  local model
+  if model="$(find_model 2>/dev/null)"; then
+    local -a shards=()
+    while IFS= read -r shard; do
+      shards+=("$shard")
+    done < <(model_shards "$model")
+    printf 'Model:         OK (%s)\n' "$model"
+    printf 'Shards:        %s\n' "${#shards[@]}"
+  else
+    printf 'Model:         MISSING in %s\n' "$MODEL_DIR"
+    ok=1
+  fi
+
+  if server_ready; then
+    printf 'Server:        running on port %s\n' "$PORT"
+  else
+    printf 'Server:        stopped (start with: %s start)\n' "$ROOT/rechid"
+  fi
+
+  if [ "$ok" -eq 0 ]; then
+    info "All good."
+  else
+    warn "Some checks failed."
+  fi
+  return "$ok"
+}
+
+usage() {
+  cat <<EOF
+Rechid - Qwen4-35B-A3B on macOS
+
+Usage: $0 <command> [options]
+
+Commands:
+  start              Start the local server (default)
+  stop               Stop the server
+  status             Show server/model status
+  chat               Start if needed and open the chat UI
+  setup <agent>      Configure an agent (see below)
+  bench              Quick generation benchmark
+  doctor             Check machine, model and server
+  download           Download the model with the Hugging Face CLI
+
+Agents: pi, omp, claude-code, codex, opencode
+
+Examples:
+  $0 chat
+  $0 setup claude-code --apply
+  $0 setup codex --apply
+  $0 stop
+
+Environment:
+  RECHID_PORT (default 8087)
+  RECHID_CTX  (default 16384)
+  RECHID_MODEL_DIR (default ~/models/qwen4-35b-a3b-q4km)
+  RECHID_API_KEY (default local-rechid)
+EOF
+}
+
+main() {
+  local command="${1:-start}"
+  shift || true
+
+  case "$command" in
+    start|serve)
+      start_server
+      ;;
+    stop|shutdown)
+      stop_server
+      ;;
+    status|status/)
+      status_server
+      ;;
+    chat|open)
+      start_server >/dev/null || die "could not start the server"
+      if command -v open >/dev/null 2>&1; then
+        open "http://127.0.0.1:${PORT}/"
+      else
+        info "Open http://127.0.0.1:${PORT}/"
+      fi
+      ;;
+    setup)
+      exec python3 "$ROOT/setup.py" "$@"
+      ;;
+    bench|benchmark)
+      do_bench
+      ;;
+    doctor)
+      do_doctor
+      ;;
+    download|fetch)
+      download_model
+      ;;
+    update)
+      info "Update check: run 'brew upgrade llama.cpp' to update the runtime, then '$0 doctor'."
+      info "The model weights are not auto-updated; use 'hf download' if you want a new quant."
+      ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      error "unknown command: $command"
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
