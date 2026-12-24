@@ -1,0 +1,2 @@
+#!/bin/bash
+exec "/opt/homebrew/bin/llama-server" --model /Users/mohamed/models/qwen4-35b-a3b-iq2xxs/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf --shard /Users/mohamed/models/qwen4-35b-a3b-iq2xxs/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf --host 127.0.0.1 --port "8087" --ctx-size "16384" --parallel 1 --n-gpu-layers 99 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --alias "qwen4-35b-a3b" >"/Users/mohamed/Desktop/rachid/server/rechid.log" 2>&1

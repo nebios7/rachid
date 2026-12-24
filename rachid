@@ -175,20 +175,28 @@ start_server() {
   fi
   info "Log:   $LOG_FILE"
 
-  # shellcheck disable=SC2086
-  nohup "$binary" \
-    "${model_args[@]}" \
-    --host 127.0.0.1 \
-    --port "$PORT" \
-    --ctx-size "$CTX" \
-    --parallel 1 \
-    --n-gpu-layers 99 \
-    --flash-attn on \
-    --cache-type-k q8_0 \
-    --cache-type-v q8_0 \
-    --alias "$MODEL_ID" \
-    >"$LOG_FILE" 2>&1 &
-  pid=$!
+  # Lance le serveur dans une session screen détachée pour qu'il survive
+  # à la fermeture du script (macOS tue sinon les processus enfants).
+  LAUNCH_SCRIPT="$SERVER_DIR/_launch.sh"
+  cat > "$LAUNCH_SCRIPT" <<LAUNCH_EOF
+#!/bin/bash
+exec "$binary" ${model_args[@]+"${model_args[@]}"} --host 127.0.0.1 --port "$PORT" --ctx-size "$CTX" --parallel 1 --n-gpu-layers 99 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --alias "$MODEL_ID" >"$LOG_FILE" 2>&1
+LAUNCH_EOF
+  chmod +x "$LAUNCH_SCRIPT"
+  screen -dmS rechid-server bash "$LAUNCH_SCRIPT"
+  # Attendre que le processus apparaisse et récupérer son PID
+  sleep 2
+  pid=""
+  for i in $(seq 1 10); do
+    pid="$(pgrep -f "llama-server.*--port ${PORT}" | head -1)"
+    if [ -n "$pid" ]; then break; fi
+    sleep 1
+  done
+  if [ -z "$pid" ]; then
+    error "Impossible de trouver le processus llama-server sur le port ${PORT}"
+    tail -n 20 "$LOG_FILE" >&2 || true
+    return 1
+  fi
   printf '%s\n' "$pid" >"$PID_FILE"
 
   if wait_ready; then

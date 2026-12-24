@@ -3,4 +3,4 @@ __pycache__/
 server/*.log
 server/*.pid
 .DS_Store
-Rechid.app/Contents/_CodeSignature/
+Rechid.app/Contents/_CodeSignature/server/_launch.sh
