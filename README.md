@@ -55,6 +55,28 @@ La commande est en aperçu par défaut. Ajoutez `--apply` pour écrire la config
 - `RECHID_API_KEY` : clé annoncée aux agents
 - `RECHID_START_TIMEOUT` : délai d'attente au démarrage
 
+### Connexion manuelle des clients (OpenAI / Anthropic)
+
+Le serveur expose deux endpoints compatibles. Aucune clé API n'est requise côté serveur, mais les SDK en ont besoin pour passer la vérification. Utilisez des valeurs factices :
+
+**Clients OpenAI (Codex, etc.) :**
+```sh
+export OPENAI_BASE_URL="http://127.0.0.1:8087/v1"
+export OPENAI_API_KEY="local-rachid"
+```
+
+**Clients Anthropic (Claude Code) :**
+```sh
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8087"
+export ANTHROPIC_API_KEY="local-rachid"
+export ANTHROPIC_MODEL="qwen4-35b-a3b"
+```
+
+Ces variables satisfairent les vérifications des SDK. `setup.py --apply` les écrit déjà automatiquement dans les fichiers de configuration des agents.
+
+**Authentification côté serveur (optionnel) :**
+Ajoutez `--api-key` au lanceur pour exiger une clé. Sans cette option, le serveur accepte tout.
+
 ## Structure
 
 - `rachid` : lanceur du serveur.
